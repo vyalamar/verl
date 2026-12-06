@@ -16,6 +16,7 @@ import inspect
 import sys
 from collections import namedtuple
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -140,6 +141,59 @@ def test_hybrid_wrapper_without_hook_uses_its_language_model_hook():
     assert getattr(wrapper, mff._FUSED_FORWARD_MODE_ATTR) == mff._LANGUAGE_MODEL_HOOK_MODE
     assert not hasattr(wrapper, "forward_backup")
     assert "forward" not in vars(wrapper)
+
+
+@pytest.fixture
+def glm_hybrid_wrapper(monkeypatch):
+    class HookHybrid(torch.nn.Module):
+        def forward(self, *, output_processor=None, output_processor_context=None):
+            pass
+
+    monkeypatch.setattr(mff, "HybridModel", HookHybrid)
+    wrapper = torch.nn.Module()
+    # Bridge exposes a provider config even when only the inner decoder owns the head.
+    wrapper.config = SimpleNamespace(params_dtype=torch.bfloat16)
+    wrapper.post_process = True
+    inner = wrapper.language_model = HookHybrid()
+    inner.config = SimpleNamespace(params_dtype=torch.bfloat16, hidden_size=8, lm_head_multiplier=0.25)
+    inner.vocab_size = 32
+    inner.post_process = True
+    inner.output_layer = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+    return wrapper
+
+
+@pytest.mark.parametrize("post_process", [True, False])
+def test_glm_hybrid_liger_uses_language_model_dimensions(monkeypatch, glm_hybrid_wrapper, post_process):
+    from verl.workers.kernel import linear_cross_entropy
+
+    wrapper = glm_hybrid_wrapper
+    if not post_process:
+        inner = wrapper.language_model
+        wrapper.post_process = inner.post_process = False
+        del inner.output_layer
+        inner.decoder = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+    group = object()
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda pg: 2)
+    configure = Mock(return_value=True)
+    monkeypatch.setattr(linear_cross_entropy, "configure_liger_flsce", configure)
+    engine_config = SimpleNamespace(max_token_len_per_gpu=16, infer_max_token_len_per_gpu=24, context_parallel_size=2)
+
+    assert mff.patch_fused_forward(wrapper, impl_backend="liger", engine_config=engine_config)
+
+    configure.assert_called_once_with(
+        max_tokens=48, hidden_size=8, local_vocab_size=16, process_group=group, device=torch.device("cpu")
+    )
+    assert getattr(wrapper, mff._FUSED_FORWARD_MODE_ATTR) == mff._LANGUAGE_MODEL_HOOK_MODE
+    assert mff.get_fused_impl_backend(wrapper) == "liger"
+    assert mff.get_fused_lm_head_spec(wrapper).pre_logit_scale == 0.25
+
+
+def test_glm_hybrid_liger_rejects_language_model_output_bias(glm_hybrid_wrapper):
+    inner = glm_hybrid_wrapper.language_model
+    inner.output_layer.bias = torch.nn.Parameter(torch.zeros(16, dtype=torch.bfloat16))
+    with pytest.raises(NotImplementedError, match="bias"):
+        mff.patch_fused_forward(glm_hybrid_wrapper, impl_backend="liger")
 
 
 def test_engine_disables_fused_kernels_when_a_chunk_is_unsupported(monkeypatch):

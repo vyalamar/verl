@@ -278,7 +278,7 @@ def _get_patching_model(model: torch.nn.Module):
     return None
 
 
-def _validate_liger_moe_runtime(model: GPTModel) -> None:
+def _validate_liger_moe_runtime(model: torch.nn.Module) -> None:
     config = model.config
     if not getattr(config, "num_moe_experts", None):
         return
@@ -305,7 +305,7 @@ def _validate_liger_moe_runtime(model: GPTModel) -> None:
             )
 
 
-def _configure_liger_runtime(model: GPTModel, engine_config) -> bool:
+def _configure_liger_runtime(model: torch.nn.Module, engine_config) -> bool:
     from verl.workers.kernel.linear_cross_entropy import configure_liger_flsce
 
     token_limits = [
@@ -319,7 +319,7 @@ def _configure_liger_runtime(model: GPTModel, engine_config) -> bool:
 
     process_group = parallel_state.get_tensor_model_parallel_group()
     tp_size = torch.distributed.get_world_size(process_group)
-    # GPTModel keeps the padded vocabulary and hidden dimensions on every PP
+    # The language model keeps the padded vocabulary and hidden dimensions on every PP
     # stage, including virtual chunks without an embedding or output weight.
     if model.vocab_size % tp_size:
         raise ValueError("Liger TP-FLSCE requires the model vocabulary to be divisible by TP size")
@@ -357,8 +357,12 @@ def patch_fused_forward(
     else:
         impl_backend = resolve_and_validate_fused_backend(impl_backend)
 
-    config = getattr(model, "config", None)
-    output_layer = getattr(model, "output_layer", None) if getattr(model, "post_process", False) else None
+    # GLM-5.3-Flash runs forward through its wrapper. The inner model owns the vocabulary and output head.
+    language_model = getattr(model, "language_model", model)
+    config = getattr(language_model, "config", None)
+    output_layer = (
+        getattr(language_model, "output_layer", None) if getattr(language_model, "post_process", False) else None
+    )
     head_spec = None
     if config is not None or output_layer is not None:
         head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
@@ -368,10 +372,10 @@ def patch_fused_forward(
             spec=head_spec,
         )
 
-    if impl_backend == "liger" and engine_config is not None and model.config.params_dtype == torch.bfloat16:
-        _configure_liger_runtime(model, engine_config)
+    if impl_backend == "liger" and engine_config is not None and config.params_dtype == torch.bfloat16:
+        _configure_liger_runtime(language_model, engine_config)
     setattr(model, _FUSED_IMPL_BACKEND_ATTR, impl_backend)
-    setattr(model, _FUSED_LM_HEAD_SPEC_ATTR, head_spec)
+    setattr(language_model, _FUSED_LM_HEAD_SPEC_ATTR, head_spec)
 
     if _get_or_resolve_fused_forward_mode(model) in (_HOOK_MODE, _LANGUAGE_MODEL_HOOK_MODE):
         return True
